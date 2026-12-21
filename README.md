@@ -66,15 +66,20 @@ plugins:
     policies:
       - ghcr.io/compliance-framework/plugin-gcp-cloudrun-policies:latest
     policy_data:
+      require_restricted_ingress: true
       allowed_ingress_settings: ["INGRESS_TRAFFIC_INTERNAL_ONLY", "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", "INGRESS_TRAFFIC_NONE"]
       ingress_exempt_service_label_keys: ["public-endpoint"]
+      require_non_public_invoker: true
       public_invoker_exempt_service_label_keys: ["public-endpoint"]
+      require_dedicated_service_account: true
       default_service_account_patterns: ["-compute@developer\\.gserviceaccount\\.com$", "@appspot\\.gserviceaccount\\.com$"]
+      require_secret_manager_for_secret_env_vars: true
       secret_env_var_name_patterns: ["(?i)(password|passwd|secret|token|api_?key|private_?key|credential)"]
       require_cmek_for_all: false
       cmek_required_service_label_keys: ["confidential", "privacy"]
       require_binary_authorization_for_all: false
       binary_authorization_required_service_label_keys: ["production"]
+      require_restricted_vpc_egress: true
       allowed_vpc_egress_settings: ["ALL_TRAFFIC"]
 ```
 
