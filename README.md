@@ -51,8 +51,10 @@ Credentials come from [Application Default Credentials][adc]: a service account 
 `GOOGLE_APPLICATION_CREDENTIALS`, workload identity, or `gcloud auth application-default login`
 for local runs.
 
-Any agent-supplied `policy_data` is passed through to Rego as `data.*`. The agent does not load
-`data.json` from OCI bundles, so mirror the bundle's `data.json` in `policy_data`:
+Any agent-supplied `policy_data` is passed through to Rego as `data.*` and overrides the bundle's
+own `data.json`. Keep every key of the bundle's `data.json` in `policy_data`, so the values in force
+are visible in the agent config. A check switched off with `require_<check>: false` is reported as
+satisfied, not skipped:
 
 ```yaml
 plugins:
