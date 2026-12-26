@@ -2,7 +2,7 @@ module github.com/compliance-framework/plugin-gcp-cloudrun
 
 go 1.26.1
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 require (
 	github.com/compliance-framework/agent v0.9.1
