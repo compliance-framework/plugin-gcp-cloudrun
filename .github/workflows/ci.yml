@@ -12,7 +12,7 @@ permissions: {}
 
 jobs:
   ci:
-    uses: compliance-framework/workflows/.github/workflows/ci-go-plugin.yml@6e7fc9c04b59c7d1117938da397f8a6f8df036ab # v1.5.2
+    uses: compliance-framework/workflows/.github/workflows/ci-go-plugin.yml@a7d631a9ed7e52407825e03904b15ec6715c95dc # v1.10.0
     permissions:
       actions: read
       contents: read
@@ -21,14 +21,14 @@ jobs:
     secrets: inherit
 
   release-checks:
-    uses: compliance-framework/workflows/.github/workflows/release-checks.yml@6e7fc9c04b59c7d1117938da397f8a6f8df036ab # v1.5.2
+    uses: compliance-framework/workflows/.github/workflows/release-checks.yml@a7d631a9ed7e52407825e03904b15ec6715c95dc # v1.10.0
     permissions:
       contents: read
 
   notify:
     needs: [ci, release-checks]
     if: always()
-    uses: compliance-framework/workflows/.github/workflows/notify-failure.yml@6e7fc9c04b59c7d1117938da397f8a6f8df036ab # v1.5.2
+    uses: compliance-framework/workflows/.github/workflows/notify-failure.yml@a7d631a9ed7e52407825e03904b15ec6715c95dc # v1.10.0
     with:
       needs: ${{ toJSON(needs) }}
     permissions:
