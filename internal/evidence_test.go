@@ -1,56 +1,56 @@
 package internal
 
-import "testing"
+import (
+	"maps"
+	"testing"
+)
 
-// TestBuildServiceEvidenceContextLabels checks the labels attached to a
-// service's evidence: the identity labels are always present, extra labels
-// from policy_labels are added, and an extra label can't override an identity
-// label (here resource_name), so evidence can't be attributed to the wrong
-// service through config.
-func TestBuildServiceEvidenceContextLabels(t *testing.T) {
-	service := ServiceResource{
-		Name:         "billing-api",
-		ProjectID:    "project-a",
-		Location:     "europe-west2",
-		ResourceName: ServiceResourceName("project-a", "europe-west2", "billing-api"),
-	}
+var testService = ServiceResource{
+	Name:         "checkout",
+	ProjectID:    "project-a",
+	Location:     "europe-west1",
+	ResourceName: "projects/project-a/locations/europe-west1/services/checkout",
+}
 
-	ctx := BuildServiceEvidenceContext(service, map[string]string{
-		"team":          "platform",       // extra label: should be added
-		"resource_name": "should-not-win", // clashes with an identity label: should be ignored
-	})
+// TestServiceEvidenceLabels checks the exact label set: the mapping's identity
+// labels plus policy_labels, which can't override an identity label.
+func TestServiceEvidenceLabels(t *testing.T) {
+	got := BuildServiceEvidenceContext(testService, map[string]string{
+		"team":          "platform",
+		"resource_name": "should-not-win",
+	}).Labels
 
 	want := map[string]string{
 		"provider":      "gcp",
 		"type":          "cloudrun-service",
-		"resource_name": "projects/project-a/locations/europe-west2/services/billing-api",
-		"service_name":  "billing-api",
+		"resource_name": "projects/project-a/locations/europe-west1/services/checkout",
+		"service_name":  "checkout",
 		"project_id":    "project-a",
-		"location":      "europe-west2",
+		"location":      "europe-west1",
 		"team":          "platform",
 	}
-	for key, value := range want {
-		if ctx.Labels[key] != value {
-			t.Errorf("label %s = %q, want %q", key, ctx.Labels[key], value)
-		}
-	}
-	// No labels beyond the expected set.
-	if len(ctx.Labels) != len(want) {
-		t.Errorf("labels = %v, want exactly %v", ctx.Labels, want)
+	if !maps.Equal(got, want) {
+		t.Errorf("labels = %v, want %v", got, want)
 	}
 }
 
-// TestBuildServiceEvidenceContextInventory checks that each service produces
-// one inventory item with a stable "gcp-cloudrun/<project>/<location>/<service>"
-// identifier, and that the evidence has two subjects: the shared Cloud Run
-// component and that inventory item.
-func TestBuildServiceEvidenceContextInventory(t *testing.T) {
-	ctx := BuildServiceEvidenceContext(ServiceResource{Name: "billing-api", ProjectID: "project-a", Location: "europe-west2"}, nil)
-
-	if len(ctx.Inventory) != 1 || ctx.Inventory[0].Identifier != "gcp-cloudrun/project-a/europe-west2/billing-api" {
-		t.Fatalf("inventory = %v", ctx.Inventory)
+// TestServiceInventoryIsUniquePerLocation checks that the subjects are the
+// shared component and the service's inventory item, and that two services with
+// the same name in different locations get different items.
+func TestServiceInventoryIsUniquePerLocation(t *testing.T) {
+	evidence := BuildServiceEvidenceContext(testService, nil)
+	if len(evidence.Inventory) != 1 || evidence.Inventory[0].GetIdentifier() != "gcp-cloudrun/project-a/europe-west1/checkout" {
+		t.Fatalf("inventory = %v", evidence.Inventory)
 	}
-	if len(ctx.Subjects) != 2 || ctx.Subjects[1].Identifier != ctx.Inventory[0].Identifier {
-		t.Fatalf("subjects = %v, want the component and the service's inventory item", ctx.Subjects)
+	if len(evidence.Subjects) != 2 ||
+		evidence.Subjects[0].GetIdentifier() != evidence.Components[0].GetIdentifier() ||
+		evidence.Subjects[1].GetIdentifier() != evidence.Inventory[0].GetIdentifier() {
+		t.Errorf("subjects = %v, want the component and the inventory item", evidence.Subjects)
+	}
+
+	elsewhere := testService
+	elsewhere.Location = "us-central1"
+	if BuildServiceEvidenceContext(elsewhere, nil).Inventory[0].GetIdentifier() == evidence.Inventory[0].GetIdentifier() {
+		t.Error("services in different locations share an inventory item")
 	}
 }

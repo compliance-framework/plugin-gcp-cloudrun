@@ -8,25 +8,51 @@ import (
 
 const cloudRunComponentIdentifier = "common-components/google-cloud-run"
 
-// ServiceResourceType is the value of the "type" label on every piece of
-// Cloud Run service evidence.
-const ServiceResourceType = "cloudrun-service"
-
-type ServiceEvidenceContext struct {
+// ResourceEvidenceContext is what every piece of evidence for one resource
+// carries besides the policy result.
+type ResourceEvidenceContext struct {
 	Labels     map[string]string
 	Components []*proto.Component
 	Inventory  []*proto.InventoryItem
 	Subjects   []*proto.Subject
 }
 
+// OriginActors are the tools that produced the evidence.
+func OriginActors() []*proto.OriginActor {
+	return []*proto.OriginActor{
+		{
+			Title: "The Continuous Compliance Framework",
+			Type:  "assessment-platform",
+			Links: []*proto.Link{
+				{
+					Href: "https://compliance-framework.github.io/docs/",
+					Rel:  StringAddressed("reference"),
+					Text: StringAddressed("The Continuous Compliance Framework"),
+				},
+			},
+		},
+		{
+			Title: "Continuous Compliance Framework - GCP Cloud Run Plugin",
+			Type:  "tool",
+			Links: []*proto.Link{
+				{
+					Href: "https://github.com/compliance-framework/plugin-gcp-cloudrun",
+					Rel:  StringAddressed("reference"),
+					Text: StringAddressed("The Continuous Compliance Framework GCP Cloud Run Plugin"),
+				},
+			},
+		},
+	}
+}
+
 // BuildServiceEvidenceContext builds the labels, component, inventory item and
 // subjects attached to every piece of evidence for one service. Extra labels
 // from the plugin's policy_labels config are added, but never override the
 // service's own identity labels.
-func BuildServiceEvidenceContext(service ServiceResource, extraLabels map[string]string) ServiceEvidenceContext {
+func BuildServiceEvidenceContext(service ServiceResource, extraLabels map[string]string) ResourceEvidenceContext {
 	labels := MergeMaps(extraLabels, map[string]string{
 		"provider":      "gcp",
-		"type":          ServiceResourceType,
+		"type":          "cloudrun-service",
 		"resource_name": service.ResourceName,
 		"service_name":  service.Name,
 		"project_id":    service.ProjectID,
@@ -38,11 +64,12 @@ func BuildServiceEvidenceContext(service ServiceResource, extraLabels map[string
 			Identifier:  cloudRunComponentIdentifier,
 			Type:        "service",
 			Title:       "Google Cloud Run",
-			Description: "Google Cloud Run runs containers as managed, autoscaled services in Google Cloud.",
-			Purpose:     "To run containerized services evaluated for serverless compliance posture.",
+			Description: "Google Cloud Run runs containers on managed, serverless infrastructure in Google Cloud.",
+			Purpose:     "To run containerized services evaluated for compliance posture.",
 		},
 	}
 
+	// Service names are only unique within a project and location.
 	inventoryID := fmt.Sprintf("gcp-cloudrun/%s/%s/%s", service.ProjectID, service.Location, service.Name)
 	inventory := []*proto.InventoryItem{
 		{
@@ -73,31 +100,10 @@ func BuildServiceEvidenceContext(service ServiceResource, extraLabels map[string
 		},
 	}
 
-	return ServiceEvidenceContext{
+	return ResourceEvidenceContext{
 		Labels:     labels,
 		Components: components,
 		Inventory:  inventory,
 		Subjects:   subjects,
 	}
-}
-
-func EvaluateServicePolicies(deps EvaluationDependencies, policyPaths []string, services []ServiceDataset, extraLabels map[string]string) ResourceEvaluationErrors {
-	return evaluateResources(
-		deps,
-		policyPaths,
-		services,
-		func(service ServiceDataset) ResourceEvidenceContext {
-			serviceCtx := BuildServiceEvidenceContext(service.Service, extraLabels)
-			return newResourceEvidenceContext(serviceCtx.Labels, serviceCtx.Subjects, serviceCtx.Components, serviceCtx.Inventory)
-		},
-		func(service ServiceDataset) (interface{}, error) {
-			return BuildServicePolicyInput(service)
-		},
-		func(service ServiceDataset, err error) {
-			deps.Logger.Error("unable to build service policy input", "resource_name", service.Service.ResourceName, "error", err)
-		},
-		func(evidences []*proto.Evidence, service ServiceDataset) {
-			PrefixEvidenceTitles(evidences, ServiceDisplayName(service))
-		},
-	)
 }

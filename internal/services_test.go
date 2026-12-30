@@ -4,311 +4,386 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
-	"cloud.google.com/go/run/apiv2/runpb"
 	"github.com/hashicorp/go-hclog"
+	run "google.golang.org/api/run/v2"
 )
 
-// fakeServiceAPI is an in-memory stand-in for the Cloud Run API so the
-// collector can be tested without GCP credentials. Entries in the error maps
-// make the matching project, location or service fail. A location with both
-// services and a list error simulates a listing that fails part way.
-type fakeServiceAPI struct {
-	locationsByProject  map[string][]string
-	locationErrors      map[string]error
-	servicesByLocation  map[string][]*runpb.Service // key: project/location
-	listErrors          map[string]error            // key: project/location
-	bindingsByService   map[string][]IAMBinding
-	iamErrors           map[string]error
-	listLocationsCalled bool
+// fakeCloudRunAPI is an in-memory CloudRunAPI. Locations are keyed by project,
+// services by "project/location" and bindings by resource name. An entry in
+// errs, under the same keys, makes that call fail; what was listed is still
+// returned, as when a later page fails.
+type fakeCloudRunAPI struct {
+	locations map[string][]string
+	services  map[string][]*run.GoogleCloudRunV2Service
+	bindings  map[string][]IAMBinding
+	errs      map[string]error
+
+	locationCalls int
 }
 
-func (f *fakeServiceAPI) ListLocations(_ context.Context, projectID string) ([]string, error) {
-	f.listLocationsCalled = true
-	return f.locationsByProject[projectID], f.locationErrors[projectID]
+func (f *fakeCloudRunAPI) ListLocations(_ context.Context, projectID string) ([]string, error) {
+	f.locationCalls++
+	return f.locations[projectID], f.errs[projectID]
 }
 
-func (f *fakeServiceAPI) ListServices(_ context.Context, projectID string, location string) ([]*runpb.Service, error) {
+func (f *fakeCloudRunAPI) ListServices(_ context.Context, projectID, location string) ([]*run.GoogleCloudRunV2Service, error) {
 	key := projectID + "/" + location
-	return f.servicesByLocation[key], f.listErrors[key]
+	return f.services[key], f.errs[key]
 }
 
-func (f *fakeServiceAPI) ServiceIAMBindings(_ context.Context, serviceName string) ([]IAMBinding, error) {
-	if err := f.iamErrors[serviceName]; err != nil {
-		return nil, err
-	}
-	return f.bindingsByService[serviceName], nil
+func (f *fakeCloudRunAPI) ServiceIAMBindings(_ context.Context, resourceName string) ([]IAMBinding, error) {
+	return f.bindings[resourceName], f.errs[resourceName]
 }
 
-func apiServiceName(project, location, id string) string {
-	return "projects/" + project + "/locations/" + location + "/services/" + id
+// namedServices returns otherwise empty services, named as the API does.
+func namedServices(projectID, location string, names ...string) []*run.GoogleCloudRunV2Service {
+	services := make([]*run.GoogleCloudRunV2Service, 0, len(names))
+	for _, name := range names {
+		services = append(services, &run.GoogleCloudRunV2Service{
+			Name: "projects/" + projectID + "/locations/" + location + "/services/" + name,
+		})
+	}
+	return services
 }
 
-// TestServiceDatasetFromAPIForHardenedService checks the mapping from the
-// Cloud Run API's Service to the policy input for a service with every
-// control in the mapping turned on: internal ingress, no public IAM, a
-// dedicated service account, CMEK, Binary Authorization, all-traffic VPC
-// egress and secrets from Secret Manager.
-func TestServiceDatasetFromAPIForHardenedService(t *testing.T) {
-	service := &runpb.Service{
-		// The API may return the project number; the resource name label
-		// must still use the configured project ID.
-		Name:    apiServiceName("123456789", "europe-west2", "billing-api"),
-		Uid:     "uid-1",
-		Labels:  map[string]string{"confidential": "true"},
-		Ingress: runpb.IngressTraffic_INGRESS_TRAFFIC_INTERNAL_ONLY,
-		BinaryAuthorization: &runpb.BinaryAuthorization{
-			BinauthzMethod: &runpb.BinaryAuthorization_UseDefault{UseDefault: true},
-		},
-		Template: &runpb.RevisionTemplate{
-			ServiceAccount: "billing-api@project-a.iam.gserviceaccount.com",
-			EncryptionKey:  "projects/project-a/locations/europe-west2/keyRings/r/cryptoKeys/k",
-			VpcAccess: &runpb.VpcAccess{
-				Connector: "projects/project-a/locations/europe-west2/connectors/c",
-				Egress:    runpb.VpcAccess_ALL_TRAFFIC,
-			},
-			Containers: []*runpb.Container{{
-				Name:  "app",
-				Image: "europe-docker.pkg.dev/project-a/app/billing:1.0",
-				Env: []*runpb.EnvVar{{
-					Name: "DB_PASSWORD",
-					Values: &runpb.EnvVar_ValueSource{ValueSource: &runpb.EnvVarSource{
-						SecretKeyRef: &runpb.SecretKeySelector{Secret: "db-password", Version: "latest"},
-					}},
-				}},
-			}},
-		},
+func resourceNames(datasets []ServiceDataset) []string {
+	names := make([]string, 0, len(datasets))
+	for _, dataset := range datasets {
+		names = append(names, dataset.Service.ResourceName)
 	}
-	bindings := []IAMBinding{{Role: "roles/run.invoker", Members: []string{"serviceAccount:frontend@project-a.iam.gserviceaccount.com"}}}
-
-	dataset := ServiceDatasetFromAPI("project-a", "europe-west2", service, bindings)
-
-	if got, want := dataset.Service.ResourceName, "projects/project-a/locations/europe-west2/services/billing-api"; got != want {
-		t.Errorf("ResourceName = %q, want %q", got, want)
-	}
-	if dataset.Service.APIName != service.Name || dataset.Service.Name != "billing-api" {
-		t.Errorf("Service = %+v", dataset.Service)
-	}
-
-	current := dataset.Context.Current
-	if current.Ingress != "INGRESS_TRAFFIC_INTERNAL_ONLY" || current.IsPublic || current.InvokerIAMDisabled {
-		t.Errorf("ingress/IAM summary = %+v", current)
-	}
-	if !current.ServiceAccountSet || current.ServiceAccount != "billing-api@project-a.iam.gserviceaccount.com" {
-		t.Errorf("service account summary = %+v", current)
-	}
-	if !current.UsesCMEK || !current.BinaryAuthorizationEnforced || current.BinaryAuthorizationBreakglass {
-		t.Errorf("CMEK/binauthz summary = %+v", current)
-	}
-	if !current.VPCAccessConfigured || current.VPCEgress != "ALL_TRAFFIC" {
-		t.Errorf("VPC summary = %+v", current)
-	}
-	if len(current.PlaintextEnvVars) != 0 {
-		t.Errorf("PlaintextEnvVars = %v, want none: the only var comes from Secret Manager", current.PlaintextEnvVars)
-	}
-	if env := dataset.Context.Template.Containers[0].Env[0]; env.Source != "secret" || env.Secret != "db-password" || env.SecretVersion != "latest" {
-		t.Errorf("env = %+v", env)
-	}
+	return names
 }
 
-// TestServiceDatasetFromAPIAppliesAPIDefaults checks that unset settings in
-// the API response read as what Cloud Run actually does: unset ingress serves
-// all traffic, an unset service account is the project default (so
-// service_account_set is false), and an unset egress on a VPC-attached service
-// routes only private ranges. With no VPC access, vpc_egress stays empty.
-func TestServiceDatasetFromAPIAppliesAPIDefaults(t *testing.T) {
-	bare := &runpb.Service{
-		Name:     apiServiceName("project-a", "us-central1", "bare"),
-		Template: &runpb.RevisionTemplate{Containers: []*runpb.Container{{Image: "gcr.io/x/y"}}},
-	}
-	current := ServiceDatasetFromAPI("project-a", "us-central1", bare, nil).Context.Current
-	if current.Ingress != "INGRESS_TRAFFIC_ALL" {
-		t.Errorf("Ingress = %q, want INGRESS_TRAFFIC_ALL", current.Ingress)
-	}
-	if current.ServiceAccountSet || current.UsesCMEK || current.BinaryAuthorizationEnforced {
-		t.Errorf("summary = %+v, want nothing set", current)
-	}
-	if current.VPCAccessConfigured || current.VPCEgress != "" {
-		t.Errorf("VPC summary = %+v, want not configured", current)
-	}
-
-	directVPC := &runpb.Service{
-		Name: apiServiceName("project-a", "us-central1", "direct-vpc"),
-		Template: &runpb.RevisionTemplate{VpcAccess: &runpb.VpcAccess{
-			NetworkInterfaces: []*runpb.VpcAccess_NetworkInterface{{Network: "default"}},
-		}},
-	}
-	current = ServiceDatasetFromAPI("project-a", "us-central1", directVPC, nil).Context.Current
-	if !current.VPCAccessConfigured || current.VPCEgress != "PRIVATE_RANGES_ONLY" {
-		t.Errorf("Direct VPC summary = %+v, want configured with PRIVATE_RANGES_ONLY", current)
-	}
-}
-
-// TestServiceDatasetFromAPIFlagsExposure checks the summary for a service that
-// fails the public-access and secret checks: allUsers and
-// allAuthenticatedUsers bindings are reported (sorted, deduplicated), the
-// invoker IAM check being off is reported, breakglass is reported, and every
-// literal env var is listed by container and name.
-func TestServiceDatasetFromAPIFlagsExposure(t *testing.T) {
-	service := &runpb.Service{
-		Name:               apiServiceName("project-a", "us-central1", "public"),
-		Ingress:            runpb.IngressTraffic_INGRESS_TRAFFIC_ALL,
-		InvokerIamDisabled: true,
-		BinaryAuthorization: &runpb.BinaryAuthorization{
-			BinauthzMethod:          &runpb.BinaryAuthorization_UseDefault{UseDefault: true},
-			BreakglassJustification: "incident 42",
-		},
-		Template: &runpb.RevisionTemplate{Containers: []*runpb.Container{
-			{Name: "app", Env: []*runpb.EnvVar{
-				{Name: "API_TOKEN", Values: &runpb.EnvVar_Value{Value: "s3cr3t"}},
-				{Name: "LOG_LEVEL", Values: &runpb.EnvVar_Value{Value: "debug"}},
-			}},
-		}},
-	}
-	bindings := []IAMBinding{
-		{Role: "roles/run.invoker", Members: []string{"allUsers", "allAuthenticatedUsers"}},
-		{Role: "roles/run.viewer", Members: []string{"allUsers"}},
-	}
-
-	dataset := ServiceDatasetFromAPI("project-a", "us-central1", service, bindings)
-	current := dataset.Context.Current
-
-	if !current.IsPublic || !current.InvokerIAMDisabled || !current.BinaryAuthorizationBreakglass {
-		t.Errorf("summary = %+v", current)
-	}
-	if want := []string{"allAuthenticatedUsers", "allUsers"}; !slices.Equal(dataset.Context.IAM.PublicMembers, want) {
-		t.Errorf("PublicMembers = %v, want %v", dataset.Context.IAM.PublicMembers, want)
-	}
-	if want := []string{"roles/run.invoker", "roles/run.viewer"}; !slices.Equal(dataset.Context.IAM.PublicRoles, want) {
-		t.Errorf("PublicRoles = %v, want %v", dataset.Context.IAM.PublicRoles, want)
-	}
-	want := []EnvVarRef{{Container: "app", Name: "API_TOKEN"}, {Container: "app", Name: "LOG_LEVEL"}}
-	if !slices.Equal(current.PlaintextEnvVars, want) {
-		t.Errorf("PlaintextEnvVars = %v, want %v", current.PlaintextEnvVars, want)
-	}
-}
-
-// TestServicePolicyInputNeverContainsEnvValues checks that a literal env var's
-// value never reaches the policy input, so a secret can't leak into evidence.
-func TestServicePolicyInputNeverContainsEnvValues(t *testing.T) {
-	service := &runpb.Service{
-		Name: apiServiceName("project-a", "us-central1", "leaky"),
-		Template: &runpb.RevisionTemplate{Containers: []*runpb.Container{{
-			Env: []*runpb.EnvVar{{Name: "API_TOKEN", Values: &runpb.EnvVar_Value{Value: "do-not-leak-me"}}},
-		}}},
-	}
-	input, err := BuildServicePolicyInput(ServiceDatasetFromAPI("project-a", "us-central1", service, nil))
-	if err != nil {
-		t.Fatalf("BuildServicePolicyInput() error = %v", err)
-	}
-	encoded, err := json.Marshal(input)
-	if err != nil {
-		t.Fatalf("marshal input: %v", err)
-	}
-	if strings.Contains(string(encoded), "do-not-leak-me") {
-		t.Fatalf("policy input contains an env var value: %s", encoded)
-	}
-	if !strings.Contains(string(encoded), `"service_context"`) || !strings.Contains(string(encoded), `"API_TOKEN"`) {
-		t.Fatalf("policy input missing expected keys: %s", encoded)
-	}
-}
-
-// TestCollectServiceDatasetsListsLocationsWhenNoneConfigured checks that with
-// no configured locations the collector lists each project's Cloud Run
-// locations and collects the services in every one of them.
-func TestCollectServiceDatasetsListsLocationsWhenNoneConfigured(t *testing.T) {
-	api := &fakeServiceAPI{
-		locationsByProject: map[string][]string{"project-a": {"europe-west2", "us-central1"}},
-		servicesByLocation: map[string][]*runpb.Service{
-			"project-a/europe-west2": {{Name: apiServiceName("project-a", "europe-west2", "one")}},
-			"project-a/us-central1":  {{Name: apiServiceName("project-a", "us-central1", "two")}},
-		},
-	}
+// TestCollectFromEmptyScope checks that a project with locations but no
+// services gives no datasets and no error.
+func TestCollectFromEmptyScope(t *testing.T) {
+	api := &fakeCloudRunAPI{locations: map[string][]string{"project-a": {"us-central1"}}}
 
 	datasets, err := CollectServiceDatasets(context.Background(), hclog.NewNullLogger(), api, []string{"project-a"}, nil)
-	if err != nil {
-		t.Fatalf("CollectServiceDatasets() error = %v", err)
-	}
-	if got := serviceNames(datasets); !slices.Equal(got, []string{"one", "two"}) {
-		t.Fatalf("services = %v, want [one two]", got)
-	}
-	if datasets[1].Service.Location != "us-central1" {
-		t.Errorf("location = %q, want the location it was listed in", datasets[1].Service.Location)
+	if err != nil || len(datasets) != 0 {
+		t.Errorf("CollectServiceDatasets() = %v, %v; want nothing", datasets, err)
 	}
 }
 
-// TestCollectServiceDatasetsUsesConfiguredLocations checks that configured
-// locations are used as given, without listing the project's locations.
-func TestCollectServiceDatasetsUsesConfiguredLocations(t *testing.T) {
-	api := &fakeServiceAPI{
-		servicesByLocation: map[string][]*runpb.Service{
-			"project-a/europe-west2": {{Name: apiServiceName("project-a", "europe-west2", "one")}},
-			"project-a/us-central1":  {{Name: apiServiceName("project-a", "us-central1", "not-in-scope")}},
-		},
-	}
-
-	datasets, err := CollectServiceDatasets(context.Background(), hclog.NewNullLogger(), api, []string{"project-a"}, []string{"europe-west2"})
-	if err != nil {
-		t.Fatalf("CollectServiceDatasets() error = %v", err)
-	}
-	if api.listLocationsCalled {
-		t.Error("ListLocations called although locations were configured")
-	}
-	if got := serviceNames(datasets); !slices.Equal(got, []string{"one"}) {
-		t.Fatalf("services = %v, want [one]", got)
+// TestCollectFailsWhenAProjectHasNoLocations checks that an empty location list
+// is an error: no service was looked for, so the run must not look successful.
+func TestCollectFailsWhenAProjectHasNoLocations(t *testing.T) {
+	_, err := CollectServiceDatasets(context.Background(), hclog.NewNullLogger(), &fakeCloudRunAPI{}, []string{"project-a"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "project-a") {
+		t.Errorf("CollectServiceDatasets() error = %v, want one naming project-a", err)
 	}
 }
 
-// TestCollectServiceDatasetsKeepsGoingAfterErrors checks error handling: a
-// project whose locations can't be listed, a location whose listing fails part
-// way (its first services are kept), and a service whose IAM policy can't be
-// read (it is skipped) are each reported in the joined error, while every
-// other service is still collected.
-func TestCollectServiceDatasetsKeepsGoingAfterErrors(t *testing.T) {
-	partial := apiServiceName("project-a", "europe-west2", "listed-before-error")
-	noIAM := apiServiceName("project-a", "us-central1", "no-iam")
-	api := &fakeServiceAPI{
-		locationsByProject: map[string][]string{"project-a": {"europe-west2", "us-central1"}},
-		locationErrors:     map[string]error{"project-b": errors.New("permission denied on project-b")},
-		servicesByLocation: map[string][]*runpb.Service{
-			"project-a/europe-west2": {{Name: partial}},
-			"project-a/us-central1":  {{Name: noIAM}, {Name: apiServiceName("project-a", "us-central1", "ok")}},
+// TestCollectUsesConfiguredLocations checks that configured locations are the
+// only ones listed, without asking the API which locations exist.
+func TestCollectUsesConfiguredLocations(t *testing.T) {
+	api := &fakeCloudRunAPI{
+		locations: map[string][]string{"project-a": {"us-central1", "europe-west1"}},
+		services: map[string][]*run.GoogleCloudRunV2Service{
+			"project-a/us-central1":  namedServices("project-a", "us-central1", "not-wanted"),
+			"project-a/europe-west1": namedServices("project-a", "europe-west1", "wanted"),
 		},
-		listErrors: map[string]error{"project-a/europe-west2": errors.New("page 2 failed")},
-		iamErrors:  map[string]error{noIAM: errors.New("iam denied")},
 	}
 
-	datasets, err := CollectServiceDatasets(context.Background(), hclog.NewNullLogger(), api, []string{"project-a", "project-b"}, nil)
+	datasets, err := CollectServiceDatasets(context.Background(), hclog.NewNullLogger(), api, []string{"project-a"}, []string{"europe-west1"})
+	if err != nil {
+		t.Fatalf("CollectServiceDatasets() error = %v", err)
+	}
+	if got, want := resourceNames(datasets), []string{"projects/project-a/locations/europe-west1/services/wanted"}; !slices.Equal(got, want) {
+		t.Errorf("collected %v, want %v", got, want)
+	}
+	if api.locationCalls != 0 {
+		t.Errorf("ListLocations called %d times, want 0", api.locationCalls)
+	}
+}
+
+// TestCollectContinuesPastErrors checks that every kind of failure is reported
+// by name while everything else, including what was listed before a listing
+// failed, is still collected.
+func TestCollectContinuesPastErrors(t *testing.T) {
+	api := &fakeCloudRunAPI{
+		locations: map[string][]string{
+			"project-a": {"partial", "healthy"},
+			"project-b": {"first-page"}, // the location listing fails after this one
+			"project-c": {"healthy"},
+		},
+		services: map[string][]*run.GoogleCloudRunV2Service{
+			"project-a/partial": namedServices("project-a", "partial", "before-error"),
+			"project-a/healthy": append(namedServices("project-a", "healthy", "unreadable", "readable"),
+				nil, &run.GoogleCloudRunV2Service{Name: "malformed"}),
+			"project-b/first-page": namedServices("project-b", "first-page", "kept"),
+			"project-c/healthy":    namedServices("project-c", "healthy", "last"),
+		},
+		errs: map[string]error{
+			"project-a/partial": errors.New("second page failed"),
+			"project-b":         errors.New("locations page failed"),
+			"projects/project-a/locations/healthy/services/unreadable": errors.New("iam denied"),
+		},
+	}
+
+	datasets, err := CollectServiceDatasets(context.Background(), hclog.NewNullLogger(), api, []string{"project-a", "project-b", "project-c"}, nil)
+
+	want := []string{
+		"projects/project-a/locations/partial/services/before-error",
+		"projects/project-a/locations/healthy/services/readable",
+		"projects/project-b/locations/first-page/services/kept",
+		"projects/project-c/locations/healthy/services/last",
+	}
+	if got := resourceNames(datasets); !slices.Equal(got, want) {
+		t.Errorf("collected %v, want %v", got, want)
+	}
 	if err == nil {
-		t.Fatal("CollectServiceDatasets() error = nil, want the joined errors")
+		t.Fatal("CollectServiceDatasets() error = nil, want every failure")
 	}
-	for _, want := range []string{"project-b", "page 2 failed", "iam denied"} {
+	for _, want := range []string{
+		"project project-a, location partial: second page failed",
+		"project project-b: locations page failed",
+		"services/unreadable: iam denied",
+		"empty service",
+		`"malformed"`,
+	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err, want)
 		}
 	}
-	if got := serviceNames(datasets); !slices.Equal(got, []string{"listed-before-error", "ok"}) {
-		t.Fatalf("services = %v, want [listed-before-error ok]", got)
+}
+
+// secretMarker stands in for a secret in the policy input tests.
+const secretMarker = "s3cr3t-marker"
+
+// fullService has every collected field set, and secretMarker everywhere else a
+// secret could sit.
+func fullService() *run.GoogleCloudRunV2Service {
+	return &run.GoogleCloudRunV2Service{
+		// The API may answer with the project number instead of the ID.
+		Name:               "projects/123456789/locations/europe-west1/services/checkout",
+		Uid:                "uid-1",
+		FunctionalType:     "FUNCTIONAL_TYPE_AGENT",
+		Labels:             map[string]string{"env": "prod"},
+		Annotations:        map[string]string{"note": secretMarker},
+		Description:        secretMarker,
+		Client:             secretMarker,
+		CustomAudiences:    []string{secretMarker},
+		Ingress:            "INGRESS_TRAFFIC_INTERNAL_ONLY",
+		InvokerIamDisabled: true,
+		BinaryAuthorization: &run.GoogleCloudRunV2BinaryAuthorization{
+			UseDefault:              true,
+			Policy:                  "projects/project-a/platforms/cloudRun/strict",
+			BreakglassJustification: secretMarker,
+		},
+		BuildConfig: &run.GoogleCloudRunV2BuildConfig{EnvironmentVariables: map[string]string{"BUILD_TOKEN": secretMarker}},
+		Template: &run.GoogleCloudRunV2RevisionTemplate{
+			Annotations:    map[string]string{"note": secretMarker},
+			Labels:         map[string]string{"note": secretMarker},
+			ServiceAccount: "checkout@project-a.iam.gserviceaccount.com",
+			EncryptionKey:  "projects/project-a/locations/europe-west1/keyRings/r/cryptoKeys/k",
+			VpcAccess: &run.GoogleCloudRunV2VpcAccess{
+				Connector: "projects/project-a/locations/europe-west1/connectors/c",
+				Egress:    "ALL_TRAFFIC",
+			},
+			Containers: []*run.GoogleCloudRunV2Container{
+				nil,
+				{
+					Name:    "app",
+					Image:   "example.com/app:" + secretMarker,
+					Command: []string{"serve", secretMarker},
+					Args:    []string{"--password=" + secretMarker},
+					LivenessProbe: &run.GoogleCloudRunV2Probe{HttpGet: &run.GoogleCloudRunV2HTTPGetAction{
+						HttpHeaders: []*run.GoogleCloudRunV2HTTPHeader{{Name: "Authorization", Value: secretMarker}},
+					}},
+					Env: []*run.GoogleCloudRunV2EnvVar{
+						nil,
+						{Name: "DB_PASSWORD", Value: secretMarker},
+						{Name: "API_KEY", ValueSource: &run.GoogleCloudRunV2EnvVarSource{
+							SecretKeyRef: &run.GoogleCloudRunV2SecretKeySelector{Secret: secretMarker, Version: "1"},
+						}},
+						{Name: "EMPTY"},
+					},
+				},
+				{Name: "sidecar", Env: []*run.GoogleCloudRunV2EnvVar{{Name: "MODE", Value: "proxy"}}},
+			},
+		},
 	}
 }
 
-// TestCollectServiceDatasetsEmptyScope checks that a project with no Cloud Run
-// services yields no datasets and no error.
-func TestCollectServiceDatasetsEmptyScope(t *testing.T) {
-	api := &fakeServiceAPI{locationsByProject: map[string][]string{"project-a": {"europe-west2"}}}
-	datasets, err := CollectServiceDatasets(context.Background(), hclog.NewNullLogger(), api, []string{"project-a"}, nil)
-	if err != nil || len(datasets) != 0 {
-		t.Fatalf("CollectServiceDatasets() = %v, %v; want no services and no error", datasets, err)
+// buildInput collects one service in project-a/europe-west1 and returns its
+// policy input, both decoded and as the JSON the agent uploads.
+func buildInput(t *testing.T, service *run.GoogleCloudRunV2Service, bindings []IAMBinding) (map[string]interface{}, string) {
+	t.Helper()
+	resource, err := newServiceResource("project-a", "europe-west1", service)
+	if err != nil {
+		t.Fatalf("newServiceResource() error = %v", err)
+	}
+	input, err := BuildServicePolicyInput(newServiceDataset(resource, service, bindings))
+	if err != nil {
+		t.Fatalf("BuildServicePolicyInput() error = %v", err)
+	}
+	data, err := json.Marshal(input)
+	if err != nil {
+		t.Fatalf("encode input: %v", err)
+	}
+	return input, string(data)
+}
+
+func assertInput(t *testing.T, got map[string]interface{}, wantJSON string) {
+	t.Helper()
+	want := make(map[string]interface{})
+	if err := json.Unmarshal([]byte(wantJSON), &want); err != nil {
+		t.Fatalf("decode expected input: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		gotJSON, _ := json.MarshalIndent(got, "", "  ")
+		t.Errorf("input =\n%s\nwant\n%s", gotJSON, wantJSON)
 	}
 }
 
-func serviceNames(datasets []ServiceDataset) []string {
-	names := make([]string, 0, len(datasets))
-	for _, dataset := range datasets {
-		names = append(names, dataset.Service.Name)
+// TestPolicyInputForFullService checks the whole input document, the contract
+// with plugin-gcp-cloudrun-policies, for a service with every setting on.
+func TestPolicyInputForFullService(t *testing.T) {
+	input, _ := buildInput(t, fullService(), []IAMBinding{
+		{Role: "roles/run.invoker", Members: []string{"allUsers"}},
+		{Role: "roles/run.admin", Members: []string{"user:a@example.com"}, Condition: "true"},
+	})
+
+	assertInput(t, input, `{
+		"service": {
+			"name": "checkout",
+			"project_id": "project-a",
+			"location": "europe-west1",
+			"resource_name": "projects/project-a/locations/europe-west1/services/checkout",
+			"uid": "uid-1",
+			"functional_type": "FUNCTIONAL_TYPE_AGENT"
+		},
+		"service_context": {
+			"labels": {"env": "prod"},
+			"current": {
+				"resource_name": "projects/project-a/locations/europe-west1/services/checkout",
+				"service_name": "checkout",
+				"project_id": "project-a",
+				"location": "europe-west1",
+				"ingress": "INGRESS_TRAFFIC_INTERNAL_ONLY",
+				"invoker_iam_disabled": true,
+				"iam_bindings": [
+					{"role": "roles/run.invoker", "members": ["allUsers"]},
+					{"role": "roles/run.admin", "members": ["user:a@example.com"], "condition": "true"}
+				],
+				"service_account": "checkout@project-a.iam.gserviceaccount.com",
+				"encryption_key": "projects/project-a/locations/europe-west1/keyRings/r/cryptoKeys/k",
+				"binary_authorization_use_default": true,
+				"binary_authorization_policy": "projects/project-a/platforms/cloudRun/strict",
+				"binary_authorization_breakglass_used": true,
+				"vpc_access_configured": true,
+				"vpc_egress": "ALL_TRAFFIC",
+				"env_vars": [
+					{"container": "app", "name": "DB_PASSWORD", "has_literal_value": true, "has_secret_ref": false},
+					{"container": "app", "name": "API_KEY", "has_literal_value": false, "has_secret_ref": true},
+					{"container": "app", "name": "EMPTY", "has_literal_value": false, "has_secret_ref": false},
+					{"container": "sidecar", "name": "MODE", "has_literal_value": true, "has_secret_ref": false}
+				]
+			}
+		}
+	}`)
+}
+
+// TestPolicyInputForBareService checks that a service with nothing set, not
+// even labels or a template, still has every key, with empty lists and objects
+// rather than null.
+func TestPolicyInputForBareService(t *testing.T) {
+	bare := `{
+		"service": {
+			"name": "bare",
+			"project_id": "project-a",
+			"location": "europe-west1",
+			"resource_name": "projects/project-a/locations/europe-west1/services/bare",
+			"uid": "",
+			"functional_type": ""
+		},
+		"service_context": {
+			"labels": {},
+			"current": {
+				"resource_name": "projects/project-a/locations/europe-west1/services/bare",
+				"service_name": "bare",
+				"project_id": "project-a",
+				"location": "europe-west1",
+				"ingress": "",
+				"invoker_iam_disabled": false,
+				"iam_bindings": [],
+				"service_account": "",
+				"encryption_key": "",
+				"binary_authorization_use_default": false,
+				"binary_authorization_policy": "",
+				"binary_authorization_breakglass_used": false,
+				"vpc_access_configured": false,
+				"vpc_egress": "",
+				"env_vars": []
+			}
+		}
+	}`
+
+	service := namedServices("project-a", "europe-west1", "bare")[0]
+	input, _ := buildInput(t, service, nil)
+	assertInput(t, input, bare)
+
+	// Settings that are present but empty give the same result.
+	service.BinaryAuthorization = &run.GoogleCloudRunV2BinaryAuthorization{}
+	service.Template = &run.GoogleCloudRunV2RevisionTemplate{VpcAccess: &run.GoogleCloudRunV2VpcAccess{}}
+	input, _ = buildInput(t, service, []IAMBinding{})
+	assertInput(t, input, bare)
+}
+
+// TestDirectVPCCountsAsVPCAccess checks that a service attached to a VPC
+// through network interfaces, with no connector, is reported as attached.
+func TestDirectVPCCountsAsVPCAccess(t *testing.T) {
+	service := namedServices("project-a", "europe-west1", "direct")[0]
+	service.Template = &run.GoogleCloudRunV2RevisionTemplate{VpcAccess: &run.GoogleCloudRunV2VpcAccess{
+		NetworkInterfaces: []*run.GoogleCloudRunV2NetworkInterface{{Network: "default"}},
+	}}
+
+	resource, err := newServiceResource("project-a", "europe-west1", service)
+	if err != nil {
+		t.Fatalf("newServiceResource() error = %v", err)
 	}
-	return names
+	if !newServiceDataset(resource, service, nil).Context.Current.VPCAccessConfigured {
+		t.Error("VPCAccessConfigured = false, want true for Direct VPC")
+	}
+}
+
+// TestPolicyInputHoldsNoSecrets checks that nothing from the places a secret
+// can sit (env values, arguments, annotations, probe headers and so on)
+// reaches the input, which the agent uploads with the evidence.
+func TestPolicyInputHoldsNoSecrets(t *testing.T) {
+	_, inputJSON := buildInput(t, fullService(), nil)
+	if strings.Contains(inputJSON, secretMarker) {
+		t.Errorf("policy input contains %q:\n%s", secretMarker, inputJSON)
+	}
+}
+
+// TestIdentityComesFromConfig checks that a service the API names by project
+// number is still identified by the configured project ID, in its resource name
+// and labels, so its evidence stream doesn't change.
+func TestIdentityComesFromConfig(t *testing.T) {
+	api := &fakeCloudRunAPI{services: map[string][]*run.GoogleCloudRunV2Service{
+		"project-a/europe-west1": namedServices("123456789", "europe-west1", "checkout"),
+	}}
+
+	datasets, err := CollectServiceDatasets(context.Background(), hclog.NewNullLogger(), api, []string{"project-a"}, []string{"europe-west1"})
+	if err != nil || len(datasets) != 1 {
+		t.Fatalf("CollectServiceDatasets() = %v, %v; want one service", datasets, err)
+	}
+	labels := BuildServiceEvidenceContext(datasets[0].Service, nil).Labels
+	for key, want := range map[string]string{
+		"resource_name": "projects/project-a/locations/europe-west1/services/checkout",
+		"project_id":    "project-a",
+		"service_name":  "checkout",
+		"location":      "europe-west1",
+	} {
+		if labels[key] != want {
+			t.Errorf("label %s = %q, want %q", key, labels[key], want)
+		}
+	}
 }

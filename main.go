@@ -17,11 +17,18 @@ type CompliancePlugin struct {
 	logger     hclog.Logger
 	config     *internal.PluginConfig
 	policyData map[string]interface{}
-	// newServiceAPI creates the Cloud Run client. Tests replace it with a fake.
-	newServiceAPI func(ctx context.Context) (internal.ServiceAPI, func() error, error)
+	// newCloudRunAPI creates the Cloud Run client. Tests replace it with a fake.
+	newCloudRunAPI func(ctx context.Context) (internal.CloudRunAPI, error)
+	// collectTimeout overrides defaultCollectTimeout in tests.
+	collectTimeout time.Duration
 }
 
-const defaultEvalTimeout = 10 * time.Minute
+const (
+	defaultEvalTimeout = 10 * time.Minute
+	// defaultCollectTimeout is shorter than defaultEvalTimeout so that if
+	// collection runs out of time, what it did read can still be evaluated.
+	defaultCollectTimeout = 8 * time.Minute
+)
 
 // defaultPolicyBundle maps policy paths to the service behavior when the agent
 // config does not set policy_behavior. The agent matches it as a substring of
@@ -29,6 +36,9 @@ const defaultEvalTimeout = 10 * time.Minute
 // (ghcr.io/compliance-framework/plugin-gcp-cloudrun-policies:...) and a local
 // checkout of that repo.
 const defaultPolicyBundle = "gcp-cloudrun-policies"
+
+// serviceBehavior selects the policies that run against Cloud Run services.
+const serviceBehavior = "service"
 
 func newEvalContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), defaultEvalTimeout)
@@ -52,7 +62,7 @@ func (l *CompliancePlugin) Configure(req *proto.ConfigureRequest) (*proto.Config
 	return &proto.ConfigureResponse{}, nil
 }
 
-// Init registers the Cloud Run service subject template, plus any risk templates the
+// Init registers the service subject template, plus any risk templates the
 // policy bundles declare.
 func (l *CompliancePlugin) Init(req *proto.InitRequest, apiHelper runner.ApiHelper) (*proto.InitResponse, error) {
 	ctx := context.Background()
@@ -60,136 +70,66 @@ func (l *CompliancePlugin) Init(req *proto.InitRequest, apiHelper runner.ApiHelp
 }
 
 // Eval collects every Cloud Run service in the configured projects, runs the
-// service policies against each one and sends the evidence to the API.
+// service policies against each one and sends the evidence to the API. If
+// anything could not be read or evaluated it reports FAILURE with the errors,
+// after sending the evidence for the rest.
 func (l *CompliancePlugin) Eval(request *proto.EvalRequest, apiHelper runner.ApiHelper) (*proto.EvalResponse, error) {
 	if request == nil {
-		return &proto.EvalResponse{Status: proto.ExecutionStatus_FAILURE}, fmt.Errorf("eval request is nil")
+		return evalResult(errors.New("eval request is nil"))
 	}
 	if l.config == nil {
-		return &proto.EvalResponse{Status: proto.ExecutionStatus_FAILURE}, fmt.Errorf("plugin is not configured")
+		return evalResult(errors.New("plugin is not configured"))
 	}
 
 	ctx, cancel := newEvalContext()
 	defer cancel()
 
-	evalStatus := proto.ExecutionStatus_SUCCESS
-	var accumulatedErrors error
-
-	policyEval := request.WithDefaultPolicyBehavior(map[string][]string{
-		defaultPolicyBundle: {"service"},
-	})
-	policyPathsByBehavior := buildPolicyPathsByBehavior(policyEval)
-	requiredDatasets := buildRequiredDatasets(policyPathsByBehavior)
-
-	if !requiredDatasets["services"] {
-		return &proto.EvalResponse{Status: evalStatus}, nil
+	policyPaths := servicePolicyPaths(request)
+	if len(policyPaths) == 0 {
+		return evalResult(nil)
 	}
 
-	newServiceAPI := l.newServiceAPI
-	if newServiceAPI == nil {
-		newServiceAPI = internal.NewCloudRunServiceAPI
+	newCloudRunAPI := l.newCloudRunAPI
+	if newCloudRunAPI == nil {
+		newCloudRunAPI = internal.NewCloudRunAPI
 	}
-	serviceAPI, closeClient, err := newServiceAPI(ctx)
+	api, err := newCloudRunAPI(ctx)
 	if err != nil {
-		return &proto.EvalResponse{Status: proto.ExecutionStatus_FAILURE}, fmt.Errorf("failed to create Cloud Run client: %w", err)
+		return evalResult(fmt.Errorf("failed to create Cloud Run client: %w", err))
 	}
-	defer func() {
-		if closeClient == nil {
-			return
-		}
-		if err := closeClient(); err != nil {
-			l.logger.Warn("failed to close Cloud Run client", "error", err)
-		}
-	}()
 
-	services, err := internal.CollectServiceDatasets(ctx, l.logger, serviceAPI, l.config.ProjectIDs, l.config.Locations)
+	collectTimeout := l.collectTimeout
+	if collectTimeout == 0 {
+		collectTimeout = defaultCollectTimeout
+	}
+	collectCtx, cancelCollect := context.WithTimeout(ctx, collectTimeout)
+	defer cancelCollect()
+	services, collectErr := internal.CollectServiceDatasets(collectCtx, l.logger, api, l.config.ProjectIDs, l.config.Locations)
+
+	evaluateErr := internal.EvaluateServicePolicies(ctx, internal.EvaluationDependencies{
+		Logger:       l.logger,
+		ApiHelper:    apiHelper,
+		PolicyData:   l.policyData,
+		PolicyLabels: l.config.PolicyLabels,
+	}, policyPaths, services)
+
+	return evalResult(errors.Join(collectErr, evaluateErr))
+}
+
+// evalResult pairs an error with a FAILURE status, so a run can't report
+// SUCCESS for something it never checked.
+func evalResult(err error) (*proto.EvalResponse, error) {
 	if err != nil {
-		evalStatus = proto.ExecutionStatus_FAILURE
-		accumulatedErrors = errors.Join(accumulatedErrors, err)
+		return &proto.EvalResponse{Status: proto.ExecutionStatus_FAILURE}, err
 	}
-
-	deps := internal.EvaluationDependencies{
-		Context:    ctx,
-		Logger:     l.logger,
-		ApiHelper:  apiHelper,
-		Actors:     originActors(),
-		PolicyData: l.policyData,
-	}
-
-	if servicePolicyPaths := policyPathsByBehavior["service"]; len(servicePolicyPaths) > 0 {
-		result := internal.EvaluateServicePolicies(deps, servicePolicyPaths, services, l.config.PolicyLabels)
-		if fatal := applyResourceEvaluationErrors(result, &evalStatus, &accumulatedErrors); fatal != nil {
-			return &proto.EvalResponse{Status: proto.ExecutionStatus_FAILURE}, fatal
-		}
-	}
-
-	return &proto.EvalResponse{Status: evalStatus}, accumulatedErrors
+	return &proto.EvalResponse{Status: proto.ExecutionStatus_SUCCESS}, nil
 }
 
-func originActors() []*proto.OriginActor {
-	return []*proto.OriginActor{
-		{
-			Title: "The Continuous Compliance Framework",
-			Type:  "assessment-platform",
-			Links: []*proto.Link{
-				{
-					Href: "https://compliance-framework.github.io/docs/",
-					Rel:  internal.StringAddressed("reference"),
-					Text: internal.StringAddressed("The Continuous Compliance Framework"),
-				},
-			},
-		},
-		{
-			Title: "Continuous Compliance Framework - GCP Cloud Run Plugin",
-			Type:  "tool",
-			Links: []*proto.Link{
-				{
-					Href: "https://github.com/compliance-framework/plugin-gcp-cloudrun",
-					Rel:  internal.StringAddressed("reference"),
-					Text: internal.StringAddressed("The Continuous Compliance Framework GCP Cloud Run Plugin"),
-				},
-			},
-		},
-	}
-}
-
-// applyResourceEvaluationErrors marks the run as failed if any resource could
-// not be fully evaluated, and returns the error that should stop the run, if any.
-func applyResourceEvaluationErrors(result internal.ResourceEvaluationErrors, evalStatus *proto.ExecutionStatus, accumulatedErrors *error) error {
-	if result.NonFatal != nil {
-		*accumulatedErrors = errors.Join(*accumulatedErrors, result.NonFatal)
-		*evalStatus = proto.ExecutionStatus_FAILURE
-	}
-	return result.Fatal
-}
-
-func supportedPolicyBehaviors() []string {
-	return []string{"service"}
-}
-
-func buildPolicyPathsByBehavior(request *proto.EvalRequest) map[string][]string {
-	policyPathsByBehavior := make(map[string][]string)
-	for _, behavior := range supportedPolicyBehaviors() {
-		policyPaths := request.PolicyPathsForBehavior(behavior)
-		if len(policyPaths) > 0 {
-			policyPathsByBehavior[behavior] = policyPaths
-		}
-	}
-	return policyPathsByBehavior
-}
-
-func buildRequiredDatasets(policyPathsByBehavior map[string][]string) map[string]bool {
-	requiredDatasets := make(map[string]bool)
-	for behavior, policyPaths := range policyPathsByBehavior {
-		if len(policyPaths) == 0 {
-			continue
-		}
-		switch behavior {
-		case "service":
-			requiredDatasets["services"] = true
-		}
-	}
-	return requiredDatasets
+// servicePolicyPaths returns the requested policy paths that apply to services.
+func servicePolicyPaths(request *proto.EvalRequest) []string {
+	return request.WithDefaultPolicyBehavior(map[string][]string{
+		defaultPolicyBundle: {serviceBehavior},
+	}).PolicyPathsForBehavior(serviceBehavior)
 }
 
 func main() {

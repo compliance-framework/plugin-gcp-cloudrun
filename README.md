@@ -1,60 +1,53 @@
 # GCP Cloud Run CCF Plugin
 
-This plugin collects read-only Google Cloud Run service configuration, evaluates CCF Rego
-policy bundles against it, and sends the resulting evidence back through the CCF agent.
+This plugin collects read-only Google Cloud Run service configuration, evaluates CCF Rego policy
+bundles against it, and sends the resulting evidence back through the CCF agent.
 
-The checks it supports, and the CIS Controls v8 safeguards they evidence, come from the signed-off
-control mapping `cis-v8-cloudrun-control-mapping.md` (ticket folder `tickets/feat/gcp-cloudrun`).
+## Supported resources
 
-## Supported resource families
+- Cloud Run services, including Cloud Run functions (which are deployed as services)
 
-The collector can evaluate policies for:
-
-- Cloud Run services, including Cloud Run functions (which are Cloud Run services)
-
-Cloud Run jobs and worker pools are not collected.
+Cloud Run jobs, worker pools and individual revisions are not covered. Checks read the service's
+template, which is what every new revision gets; an older revision that still serves traffic can
+differ.
 
 ## How it fits in CCF
 
 The CCF agent starts this binary through HashiCorp go-plugin, passes configuration and policy
-paths over gRPC, and receives generated evidence through the runner callback. This repository
-does not call the CCF API directly.
+paths over gRPC, and receives the evidence through the runner callback. This repository does not
+call the CCF API directly.
 
-During plugin initialisation, the `gcp-cloudrun-service` subject template and any risk templates
-declared by the configured policy bundles are registered through the agent API helper.
+During initialisation the plugin registers the `gcp-cloudrun-service` subject template and any
+risk templates declared by the configured policy bundles.
 
 ## Default policy bundle mapping
 
-| Repository                   | Behavior | Primary input                         |
-| ---------------------------- | -------- | ------------------------------------- |
-| plugin-gcp-cloudrun-policies | service  | input.service + input.service_context |
+| Repository                   | Behavior  | Primary input                             |
+| ---------------------------- | --------- | ----------------------------------------- |
+| plugin-gcp-cloudrun-policies | `service` | `input.service` + `input.service_context` |
 
 Any policy path containing `gcp-cloudrun-policies` is run against every service. Set
-`policy_behavior` in the agent config to map other bundles to the `service` behavior.
+`policy_behavior` in the agent config to map other bundles to the `service` behavior. If no
+configured bundle maps to it, nothing is collected.
 
 ## Configuration
 
-| Key             | Type                     | Default                        | Description                                                                 |
-| --------------- | ------------------------ | ------------------------------ | --------------------------------------------------------------------------- |
-| `project_ids`   | comma-separated string   | –                              | GCP project IDs whose Cloud Run services are collected.                     |
-| `project_id`    | string                   | –                              | A single project ID, used when `project_ids` is not set.                    |
-| `locations`     | comma-separated string   | every Cloud Run location       | Cloud Run regions to collect from, e.g. `europe-west2,us-central1`.         |
-| `policy_labels` | JSON object as a string  | `{}`                           | Extra labels added to every piece of evidence. They never override the identity labels. |
+| Key             | Type                 | Default                | Description                                                                           |
+| --------------- | -------------------- | ---------------------- | ------------------------------------------------------------------------------------- |
+| `project_ids`   | comma-separated list | none                   | GCP project IDs whose services are collected.                                         |
+| `project_id`    | string               | `GOOGLE_CLOUD_PROJECT` | A single project ID, used when `project_ids` is not set. Several values are an error. |
+| `locations`     | comma-separated list | every location         | Collect only from these locations, e.g. `europe-west1,us-central1`.                   |
+| `policy_labels` | JSON object          | none                   | Extra labels added to every piece of evidence. They never override identity labels.   |
 
-When neither project key is set, the plugin falls back to the `GOOGLE_CLOUD_PROJECT` environment
-variable. Configure fails if no project can be found.
+When neither project key is set, the plugin uses the `GOOGLE_CLOUD_PROJECT` environment variable.
+Configure fails if no project can be found.
 
-Without `locations`, the plugin lists each project's Cloud Run locations (about 40 regions) and
-lists services in each one. Set `locations` to the regions you use to cut the number of calls.
+Write each project the same way every time: evidence is identified by the project as configured,
+so switching between a project's ID and its number starts new evidence streams.
 
-Credentials come from [Application Default Credentials][adc]: a service account key in
-`GOOGLE_APPLICATION_CREDENTIALS`, workload identity, or `gcloud auth application-default login`
-for local runs.
-
-Any agent-supplied `policy_data` is passed through to Rego as `data.*` and overrides the bundle's
-own `data.json`. Keep every key of the bundle's `data.json` in `policy_data`, so the values in force
-are visible in the agent config. A check switched off with `require_<check>: false` is reported as
-satisfied, not skipped:
+`policy_data` from the agent config reaches the policies as `data.<key>` and overrides the
+bundle's own defaults. This example repeats those defaults, so that the values in force are
+visible in the config:
 
 ```yaml
 plugins:
@@ -63,102 +56,125 @@ plugins:
     protocol_version: 2
     config:
       project_ids: "my-prod-project,my-shared-project"
-      locations: "europe-west2"
       policy_labels: '{"team":"platform"}'
     policies:
       - ghcr.io/compliance-framework/plugin-gcp-cloudrun-policies:latest
     policy_data:
       require_restricted_ingress: true
-      allowed_ingress_settings: ["INGRESS_TRAFFIC_INTERNAL_ONLY", "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", "INGRESS_TRAFFIC_NONE"]
-      ingress_exempt_service_label_keys: ["public-endpoint"]
+      allowed_ingress_settings:
+        - INGRESS_TRAFFIC_INTERNAL_ONLY
+        - INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER
+        - INGRESS_TRAFFIC_NONE
+      ingress_exempt_service_label_keys: [public-endpoint]
       require_non_public_invoker: true
-      public_invoker_exempt_service_label_keys: ["public-endpoint"]
+      public_invoker_exempt_service_label_keys: [public-endpoint]
       require_dedicated_service_account: true
-      default_service_account_patterns: ["-compute@developer\\.gserviceaccount\\.com$", "@appspot\\.gserviceaccount\\.com$"]
+      default_service_account_patterns:
+        - '-compute@developer\.gserviceaccount\.com$'
+        - '@appspot\.gserviceaccount\.com$'
       require_secret_manager_for_secret_env_vars: true
-      secret_env_var_name_patterns: ["(?i)(password|passwd|secret|token|api_?key|private_?key|credential)"]
+      secret_env_var_name_patterns:
+        - '(?i)(password|passwd|secret|token|api_?key|private_?key|credential)'
       require_cmek_for_all: false
-      cmek_required_service_label_keys: ["confidential", "privacy"]
+      cmek_required_service_label_keys: [confidential, privacy]
       require_binary_authorization_for_all: false
-      binary_authorization_required_service_label_keys: ["production"]
+      binary_authorization_required_service_label_keys: [production]
       require_restricted_vpc_egress: true
-      allowed_vpc_egress_settings: ["ALL_TRAFFIC"]
+      allowed_vpc_egress_settings: [ALL_TRAFFIC]
 ```
+
+## Credentials
+
+Credentials come from [Application Default Credentials][adc]: a service account key in
+`GOOGLE_APPLICATION_CREDENTIALS`, workload identity, or `gcloud auth application-default login`
+for local runs.
 
 ## Required permissions
 
 The plugin only reads configuration. Grant its identity `roles/run.viewer` on each project, or a
 custom role with:
 
-- `run.locations.list` (not needed when `locations` is set)
 - `run.services.list`
 - `run.services.getIamPolicy`
+- `run.locations.list`, only if `locations` is not set
 
-It never reads environment variable values, secrets or container images.
+The Cloud Run Admin API (`run.googleapis.com`) must be enabled in each project.
 
 ## Data collected
 
-For each Cloud Run service in the configured projects and locations, the plugin collects and
-normalises:
+The agent uploads the policy input with the evidence, so the plugin copies only the fields below
+and never the raw API resource.
 
-- service name, project ID, location, full resource name (with the project ID), the name as the
-  API returned it, UID, URL, functional type, latest ready revision, create and update times
-- service labels
-- ingress setting, and whether the IAM invoker check is disabled
-- IAM policy bindings, including conditional bindings, with any `allUsers` or
-  `allAuthenticatedUsers` members and the roles they hold
-- Binary Authorization settings (default policy, named policy, breakglass justification)
-- the revision template: service account, CMEK key, VPC access (connector, Direct VPC interfaces,
-  egress), and each container's name, image and environment variable **names and sources**
-  (literal or Secret Manager). Literal values are never read into the policy input.
+`input.service` identifies the service: `name`, `project_id`, `location`, `resource_name`, `uid`
+and `functional_type`.
 
-The policy input has the service under `input.service` and its context under
-`input.service_context`. `input.service_context.current` is a flat summary with Cloud Run's API
-defaults already applied, so most policies need only one field:
+`input.service_context.labels` holds the service's own GCP labels.
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `service_name`, `project_id`, `location` | string | Identity |
-| `ingress` | string | Effective ingress; unset reads as `INGRESS_TRAFFIC_ALL` |
-| `is_public` | bool | A binding grants a role to `allUsers` or `allAuthenticatedUsers` |
-| `invoker_iam_disabled` | bool | The IAM invoker check is off |
-| `service_account` | string | Revision service account; empty means the project default |
-| `service_account_set` | bool | `service_account` is not empty |
-| `uses_cmek` | bool | The template sets a CMEK key |
-| `binary_authorization_enforced` | bool | `use_default` is true or a policy is named |
-| `binary_authorization_breakglass` | bool | A breakglass justification is set |
-| `vpc_access_configured` | bool | A connector or Direct VPC interface is set |
-| `vpc_egress` | string | Effective egress when VPC access is configured (unset reads as `PRIVATE_RANGES_ONLY`); empty otherwise |
-| `plaintext_env_vars` | array of `{container, name}` | Env vars set to a literal value |
+`input.service_context.current` is a flat summary. Every key is always present:
 
-Service labels are at `input.service_context.labels`. For example:
+| Field                                                      | Value                                                                                                      |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `resource_name`, `service_name`, `project_id`, `location`  | The service's identity, repeated                                                                           |
+| `ingress`                                                  | Ingress setting, `""` if unset                                                                             |
+| `invoker_iam_disabled`                                     | Whether the IAM check on callers is turned off                                                             |
+| `iam_bindings`                                             | `role`, `members` and, for conditional bindings, the `condition` expression                                |
+| `service_account`                                          | Service account the service runs as, `""` if unset                                                         |
+| `encryption_key`                                           | Customer-managed encryption key, `""` if unset                                                             |
+| `binary_authorization_use_default`                         | Whether the project's default Binary Authorization policy applies                                          |
+| `binary_authorization_policy`                              | A specific Binary Authorization policy, `""` if unset                                                      |
+| `binary_authorization_breakglass_used`                     | Whether a breakglass justification is set (not its text)                                                   |
+| `vpc_access_configured`                                    | Whether the service has a VPC connector or Direct VPC network interfaces                                   |
+| `vpc_egress`                                               | VPC egress setting, `""` if unset                                                                          |
+| `env_vars`                                                 | `container`, `name`, `has_literal_value` and `has_secret_ref` per environment variable. **Never its value.** |
+
+Unset settings are passed on as they are; the policies apply the API's defaults. `iam_bindings`
+covers the policy set on the service itself, not roles inherited from its project, folder or
+organization.
+
+For example, a policy can read:
 
 ```rego
-violation contains {"id": "service_public_iam_member"} if {
-	input.service_context.current.is_public
+violation contains {"id": "invoker_iam_disabled"} if {
+	input.service_context.current.invoker_iam_disabled
 }
 ```
 
-If listing a project's locations or a location's services, or reading a service's IAM policy,
-fails, the error is logged and returned, the run is marked as failed, and the other services are
-still evaluated, including those listed before a listing failed.
+### Evidence labels
 
-## Evidence labels
+Every piece of evidence has these labels, plus any `policy_labels`:
 
-Every piece of evidence carries `provider` (`gcp`), `type` (`cloudrun-service`),
-`resource_name`, `service_name`, `project_id` and `location`. `resource_name`
-(`projects/{project_id}/locations/{location}/services/{service}`) is the subject identity, so a
-service keeps one evidence stream per policy across runs.
+| Label                                    | Value                                                                               |
+| ---------------------------------------- | ----------------------------------------------------------------------------------- |
+| `provider`                               | `gcp`                                                                               |
+| `type`                                   | `cloudrun-service`                                                                  |
+| `resource_name`                          | `projects/{project}/locations/{location}/services/{service}`, the stable identifier |
+| `service_name`, `project_id`, `location` | The parts of `resource_name`                                                        |
+
+## Error behaviour
+
+If part of the configuration can't be read or a policy can't be evaluated, the error is logged and
+returned and the run is marked as failed, but everything else is still evaluated and its evidence
+sent. This covers a project, location or later page that can't be listed, a listing the API
+reports as incomplete, and a policy that errors. A service whose IAM policy can't be read gets no
+evidence in that run, because it would otherwise look private.
+
+Failing to send evidence stops the run.
+
+Calls are tried up to 5 times on temporary errors (408, 429, 5xx and connection failures), for at
+most 30 seconds per project when listing locations, 1 minute per location when listing services,
+and 30 seconds per IAM policy. A run lasts at most 10 minutes, of which collection may use 8.
+Locations are read one after another, so setting `locations` makes runs shorter.
 
 ## Development
 
+The Makefile needs the [`opa`](https://www.openpolicyagent.org/docs/latest/cli/) CLI.
+
 ```shell
-go test ./...   # or: make test
+make test       # or: go test ./...
 make build      # writes dist/plugin
 ```
 
-The Makefile needs the `opa` CLI installed. To run the plugin against a local agent checked out
-next to this repo, see `make run`.
+To run the plugin against a local agent checked out next to this repo, see `make run`.
 
 ## Releasing
 
@@ -169,9 +185,9 @@ next to this repo, see `make run`.
 
 - [plugin-gcp-cloudrun-policies](https://github.com/compliance-framework/plugin-gcp-cloudrun-policies),
   the Rego policies this plugin evaluates
-- [plugin-gcp-storage](https://github.com/compliance-framework/plugin-gcp-storage), the plugin
-  this one is modelled on
-- [local-dev](https://github.com/compliance-framework/local-dev), where the demo agent for this
-  plugin runs
+- [plugin-gcp-storage](https://github.com/compliance-framework/plugin-gcp-storage), the equivalent
+  for Cloud Storage buckets
+- [local-dev](https://github.com/compliance-framework/local-dev), which runs the agent, API and
+  plugins end to end
 
 [adc]: https://cloud.google.com/docs/authentication/application-default-credentials

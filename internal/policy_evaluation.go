@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	policyManager "github.com/compliance-framework/agent/policy-manager"
@@ -11,111 +12,82 @@ import (
 	"github.com/hashicorp/go-hclog"
 )
 
+// EvaluationDependencies is what running policies needs besides the resources.
 type EvaluationDependencies struct {
-	Context    context.Context
-	Logger     hclog.Logger
-	ApiHelper  runner.ApiHelper
-	Actors     []*proto.OriginActor
+	Logger    hclog.Logger
+	ApiHelper runner.ApiHelper
+	// PolicyData reaches the policies as data.<key>.
 	PolicyData map[string]interface{}
+	// PolicyLabels are extra labels added to every piece of evidence.
+	PolicyLabels map[string]string
 }
 
-type ResourceEvidenceContext struct {
-	Labels     map[string]string
-	Components []*proto.Component
-	Inventory  []*proto.InventoryItem
-	Subjects   []*proto.Subject
-}
-
-type ResourceEvaluationErrors struct {
-	Fatal    error
-	NonFatal error
-}
-
-func evaluateResources[T any](deps EvaluationDependencies, policyPaths []string, resources []T, buildContext func(T) ResourceEvidenceContext, buildInput func(T) (interface{}, error), onInputError func(T, error), afterGenerate func([]*proto.Evidence, T)) ResourceEvaluationErrors {
+// EvaluateServicePolicies runs every policy path against each service and sends
+// the evidence. A policy that can't be evaluated doesn't stop the others; its
+// error is returned at the end. A failure to send evidence stops the run and is
+// returned with the errors before it.
+func EvaluateServicePolicies(ctx context.Context, deps EvaluationDependencies, policyPaths []string, services []ServiceDataset) error {
 	var accumulatedErrors error
 
-	for _, resource := range resources {
-		resourceCtx := buildContext(resource)
-		input, err := buildInput(resource)
-		if err != nil {
-			if onInputError != nil {
-				onInputError(resource, err)
-			}
-			accumulatedErrors = errors.Join(accumulatedErrors, err)
-			continue
-		}
+	for _, service := range services {
+		name := service.Service.ResourceName
 
-		evidences, err := generateResourceEvidences(deps.Context, deps.Logger, deps.Actors, policyPaths, input, resourceCtx.Labels, resourceCtx.Subjects, resourceCtx.Components, resourceCtx.Inventory, deps.PolicyData)
-		if afterGenerate != nil {
-			afterGenerate(evidences, resource)
-		}
+		evidences, err := generateServiceEvidences(ctx, deps, policyPaths, service)
 		if err != nil {
-			accumulatedErrors = errors.Join(accumulatedErrors, err)
+			deps.Logger.Error("unable to evaluate policies", "service", name, "error", err)
+			accumulatedErrors = errors.Join(accumulatedErrors, fmt.Errorf("evaluate policies for service %s: %w", name, err))
 		}
 		if len(evidences) == 0 {
 			continue
 		}
-		if err = deps.ApiHelper.CreateEvidence(deps.Context, evidences); err != nil {
-			deps.Logger.Error("failed to send evidences", "error", err)
-			return ResourceEvaluationErrors{Fatal: err, NonFatal: accumulatedErrors}
+		if err := deps.ApiHelper.CreateEvidence(ctx, evidences); err != nil {
+			deps.Logger.Error("unable to send evidence", "service", name, "error", err)
+			return errors.Join(accumulatedErrors, fmt.Errorf("send evidence for service %s: %w", name, err))
 		}
 	}
 
-	return ResourceEvaluationErrors{NonFatal: accumulatedErrors}
+	return accumulatedErrors
 }
 
-func newResourceEvidenceContext(labels map[string]string, subjects []*proto.Subject, components []*proto.Component, inventory []*proto.InventoryItem) ResourceEvidenceContext {
-	return ResourceEvidenceContext{
-		Labels:     labels,
-		Components: components,
-		Inventory:  inventory,
-		Subjects:   subjects,
+// generateServiceEvidences returns the evidence from the policies that could be
+// evaluated, along with the errors from those that couldn't.
+func generateServiceEvidences(ctx context.Context, deps EvaluationDependencies, policyPaths []string, service ServiceDataset) ([]*proto.Evidence, error) {
+	input, err := BuildServicePolicyInput(service)
+	if err != nil {
+		return nil, fmt.Errorf("build policy input: %w", err)
 	}
-}
+	evidenceContext := BuildServiceEvidenceContext(service.Service, deps.PolicyLabels)
 
-func generateResourceEvidences(ctx context.Context, logger hclog.Logger, actors []*proto.OriginActor, policyPaths []string, input interface{}, labels map[string]string, subjects []*proto.Subject, components []*proto.Component, inventory []*proto.InventoryItem, policyData map[string]interface{}) ([]*proto.Evidence, error) {
-	activities := make([]*proto.Activity, 0)
 	evidences := make([]*proto.Evidence, 0)
 	var accumulatedErrors error
-
 	for _, policyPath := range policyPaths {
 		processor := policyManager.NewPolicyProcessor(
-			logger,
-			labels,
-			subjects,
-			components,
-			inventory,
-			actors,
-			activities,
-			policyData,
+			deps.Logger,
+			evidenceContext.Labels,
+			evidenceContext.Subjects,
+			evidenceContext.Components,
+			evidenceContext.Inventory,
+			OriginActors(),
+			nil, // activities: the processor adds its own
+			deps.PolicyData,
 		)
-		evidence, err := processor.GenerateResults(ctx, policyPath, input)
-		evidences = append(evidences, evidence...)
-		if err != nil {
-			accumulatedErrors = errors.Join(accumulatedErrors, err)
-		}
+		results, err := processor.GenerateResults(ctx, policyPath, input)
+		evidences = append(evidences, results...)
+		accumulatedErrors = errors.Join(accumulatedErrors, err)
 	}
 
+	prefixEvidenceTitles(evidences, service.Service.Name)
 	return evidences, accumulatedErrors
 }
 
-func PrefixEvidenceTitles(evidences []*proto.Evidence, prefix string) {
-	prefix = strings.TrimSpace(prefix)
-	if prefix == "" {
-		return
-	}
-
+// prefixEvidenceTitles puts the resource's name in front of each policy title,
+// so evidence for different resources can be told apart in a list.
+func prefixEvidenceTitles(evidences []*proto.Evidence, prefix string) {
 	for _, evidence := range evidences {
-		if evidence == nil {
-			continue
-		}
-
-		title := strings.TrimSpace(evidence.GetTitle())
-		if title == "" {
+		if title := strings.TrimSpace(evidence.GetTitle()); title != "" {
+			evidence.Title = prefix + " | " + title
+		} else {
 			evidence.Title = prefix
-			continue
 		}
-
-		evidence.Title = prefix + " | " + title
 	}
 }
